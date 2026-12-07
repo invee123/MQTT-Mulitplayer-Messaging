@@ -1,3 +1,26 @@
 node_modules/
 dist/
 *.tsbuildinfo
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+credentials.json
+secrets.*
+
+# OS, editor & tooling artifacts
+.DS_Store
+*.log
+npm-debug.log*
+coverage/
+.vscode/
+.idea/
+*.sqlite
+*.db
+*.tgz
