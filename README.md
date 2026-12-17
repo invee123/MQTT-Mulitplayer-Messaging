@@ -20,7 +20,7 @@ Pick the topology that matches your game's trust and state requirements:
 | --- | --- | --- |
 | **Authority** | Single authoritative host browser processes `onIntent` | Every peer holds state and merges via `mergeState` |
 | **Hidden info / secrets** | **Yes** (`sanitizeForPeer`, `sanitizeForBaseline`) — e.g. card hands, secret roles | **No** — every peer sees the full shared state |
-| **If creator locks/leaves** | `hostDown` standby banner; optional `initiateHostHandoff` | Seamless — remaining peers keep playing |
+| **If creator locks/leaves** | `hostDown` standby banner; `createMqttFailoverRoom` lets a player take over automatically; optional `initiateHostHandoff` | Seamless — remaining peers keep playing |
 | **Chat, typing, kick, session tokens** | Built-in | Not included |
 | **Read-only TV / Display mode** | Built-in (`createMqttDisplayRoom`) | Not included |
 | **Best for** | Card games (Cribbage, Poker), social deduction, Jackbox-style TV games | Shared boards, scorekeepers, co-op puzzles with no secrets |
@@ -184,6 +184,49 @@ guest.sendIntent({ type: 'guess', value: 85 })
   - Host: `const ok = await host.initiateHostHandoff?.(targetPeerId, { state, peerIds, displayPeerIds, peerNames, chatHistory, meta })`.
   - Target guest: handle `onHostHandoff(payload, fromHostPeerId)`, close the guest room, and start `createMqttHostRoom` with `initialCode`, `initialState`, `initialPeerIds`, `initialDisplayPeerIds`, `initialPeerNames`, `initialChatHistory`, and `fallbackHostId`.
   - Other guests: notified via `onHostChanged(hostPeerId, hostSessionId)`.
+
+---
+
+#### Automatic host failover (`createMqttFailoverRoom`)
+
+Use this instead of `createMqttHostRoom` / `createMqttGuestRoom` when the game should survive the host's phone locking, its tab being frozen, or its network dropping. Every player device can become the host; the device keeps the same peer ID in both roles.
+
+```ts
+import { createMqttFailoverRoom } from 'mqtt-multiplayer-messaging'
+
+const room = createMqttFailoverRoom<GameState, GameIntent, number>(
+  {
+    onStatus, onSnapshot, onIntent, onPeerChange,
+    onRoleChange(role, replica) {
+      if (role === 'host' && replica) {
+        // A player just took over: adopt the authoritative game and carry on hosting.
+        state = replica.state
+        secretTarget = replica.secret ?? secretTarget
+      }
+      // role === 'guest': a newer host exists (we were the old host and woke up) — wait for onSnapshot.
+    },
+  },
+  {
+    role: amCreating ? 'host' : 'guest',
+    code: amCreating ? undefined : joinCode,
+    config: ROOM_CONFIG,
+    host: { sanitizeForPeer, sanitizeForBaseline, createJoinIntent },
+    guest: { sanitizeBaselineOnReceive, getStateVersion: (s) => s.version },
+  },
+)
+// room.role, room.code, room.clientId, room.epoch
+```
+
+How it works:
+
+1. The host publishes an unredacted **replica** (state, secret, roster in join order, chat, optional `getFailoverMeta()` data) on the lobby after every change and every 10 s.
+2. Guests that miss HELLO for ~12 s become candidates in join order; candidate N waits N × 3 s (`timing.failoverStaggerMs`). A guest whose own connection was down does not count that time as host silence.
+3. The new host announces `epoch + 1` in HELLO and STATE. Guests and displays follow the highest epoch and ignore stale hosts, so the original host can never pull the room back.
+4. When the old host wakes (or reloads and re-opens the room at epoch 0), it sees the newer HELLO, steps down to a guest (`onRoleChange('guest')`) and keeps its player ID.
+
+Trade-off: the replica is not redacted. Hidden information is only hidden from players who do not inspect network traffic. Fine for party games among friends; not for anything competitive.
+
+Lower-level building blocks if you manage rooms yourself: host options `replicateForFailover`, `getFailoverMeta`, `hostEpoch`, `onSuperseded`; guest options `onFailoverTakeover`, `initialHostId`, `initialHostEpoch`; and `abandon()` on any room to stop without sending LEAVE.
 
 ---
 

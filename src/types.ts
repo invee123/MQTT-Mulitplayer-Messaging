@@ -32,6 +32,28 @@ export type TvAssignOutcome = {
   roomCode: string
 }
 
+/**
+ * Everything a player needs to take over as host if the current host disappears
+ * (phone locked, tab killed, network gone). Broadcast by hosts created with
+ * `replicateForFailover: true`. Contains the UNREDACTED state and secret.
+ */
+export type FailoverReplica<TState = unknown, TSecret = unknown, TChat = unknown> = {
+  /** Peer ID of the host that produced this replica. */
+  hostId: string
+  /** Host epoch: 0 for the room creator, +1 for every automatic takeover. */
+  epoch: number
+  state: TState
+  secret?: TSecret
+  /** Player peer IDs in succession order (earliest joiner first). The host itself is excluded. */
+  peerIds: string[]
+  displayPeerIds: string[]
+  peerNames: Record<string, string>
+  chatHistory: TChat[]
+  /** Extra host-only data from `getFailoverMeta` (e.g. token maps, timers). */
+  meta?: Record<string, unknown>
+  updatedAt: number
+}
+
 export type HostHandoffPayload<TState = unknown, TChat = unknown> = {
   state: TState
   peerIds: string[]
@@ -154,6 +176,11 @@ export type RoomTransport<TState = unknown, TIntent = unknown, TSecret = void, T
   ) => Promise<boolean>
   /** Force a wake/re-sync check on sockets and state. */
   requestSync?: () => void
+  /**
+   * Stop without telling anyone (no LEAVE, retained baseline left in place).
+   * Used when switching roles during failover so the room keeps going.
+   */
+  abandon?: () => void
 }
 
 export type MqttRoomTimingOptions = {
@@ -175,6 +202,10 @@ export type MqttRoomTimingOptions = {
   peerPingMs?: number
   /** Overrides the guest JOIN retry cadence (ms). */
   joinRetryMs?: number
+  /** Delay between failover candidates: candidate N waits N × this after the host goes quiet. Defaults to 3000. */
+  failoverStaggerMs?: number
+  /** How often a failover-replicating host re-sends its replica even with no changes (ms). Defaults to 10000. */
+  replicaRefreshMs?: number
 }
 
 export type MqttRoomConfig = {
@@ -248,6 +279,21 @@ export type MqttHostOptions<TState, TIntent, TSecret = void, TChat = unknown> = 
   initialDisplayPeerIds?: readonly string[]
   /** Initial peer display names to pre-populate on resume/handoff. */
   initialPeerNames?: Record<string, string>
+  /**
+   * Publish a full, unredacted replica (state, secret, roster, chat) on the lobby so a
+   * player can take over automatically if this host goes quiet. Anyone subscribed to the
+   * room can read it, so hidden information is only hidden from honest clients.
+   */
+  replicateForFailover?: boolean
+  /** Extra host-only data to carry in the failover replica. */
+  getFailoverMeta?: () => Record<string, unknown> | undefined
+  /** This host's epoch, announced in HELLO and STATE. Defaults to 0; takeovers use previous + 1. */
+  hostEpoch?: number
+  /**
+   * Called when another host with a higher epoch (or the same epoch and a smaller peer ID)
+   * announces itself on this room. The caller should step down (see `createMqttFailoverRoom`).
+   */
+  onSuperseded?: (hostPeerId: string, epoch: number, hostSessionId?: string) => void
 }
 
 export type MqttSubscriberOptions<TState, TIntent = unknown, TChat = unknown> = MqttRoomConfig & {
@@ -265,4 +311,16 @@ export type MqttSubscriberOptions<TState, TIntent = unknown, TChat = unknown> = 
   isolateDisplayChat?: boolean
   /** Optional explicit subscriber peer ID. */
   peerId?: string
+  /** Host peer ID to talk to initially (defaults to the room creator's ID). */
+  initialHostId?: string
+  /** Host session ID known up front (e.g. after stepping down to a newer host). */
+  initialHostSessionId?: string
+  /** Host epoch known up front; HELLO/STATE from lower epochs are ignored. Defaults to 0. */
+  initialHostEpoch?: number
+  /**
+   * Become a failover candidate: keep the host's replica and, if the host goes quiet,
+   * call this with it when it is this player's turn in the succession order.
+   * Players only; ignored for displays.
+   */
+  onFailoverTakeover?: (replica: FailoverReplica<TState, unknown, TChat>) => void
 }

@@ -13,6 +13,7 @@ import { connectMqttSignal, type MqttSignalClient } from './signal.js'
 import {
   BoundedIdSet,
   isExpiredPublicSnapshot,
+  type FailoverReplica,
   type HostHandoffPayload,
   type MqttHostOptions,
   type MqttRoomConfig,
@@ -48,13 +49,28 @@ const BASELINE_THROTTLE_MS = 150
 /** Delay before a guest retries after all its sockets drop. */
 const GUEST_RECONNECT_DELAY_MS = 2_000
 const DEFAULT_MAX_CHAT_HISTORY = 60
+/** Candidate N in the succession list waits N × this before taking over. */
+const FAILOVER_STAGGER_MS = 3_000
+/** Minimum gap between replica publishes. */
+const REPLICA_THROTTLE_MS = 250
+/** Replica refresh cadence even when nothing changed (covers dropped QoS 0 packets). */
+const REPLICA_REFRESH_MS = 10_000
+
+/**
+ * True when host `a` should win over host `b`: higher epoch first, then the
+ * lexicographically smaller peer ID so every device picks the same winner.
+ */
+export function hostOutranks(a: { id: string; epoch: number }, b: { id: string; epoch: number }): boolean {
+  if (a.epoch !== b.epoch) return a.epoch > b.epoch
+  return a.id < b.id
+}
 
 export function isDisplayPeerId(peerId: string, displayPeerPrefix = DEFAULT_DISPLAY_PEER_PREFIX): boolean {
   return peerId.startsWith(displayPeerPrefix)
 }
 
 type WireMessage<TState = unknown, TIntent = unknown, TChat = unknown> =
-  | { type: 'HELLO'; src: string; hostSessionId?: string }
+  | { type: 'HELLO'; src: string; hostSessionId?: string; epoch?: number }
   | {
       type: 'JOIN'
       msgId?: string
@@ -67,7 +83,7 @@ type WireMessage<TState = unknown, TIntent = unknown, TChat = unknown> =
   | { type: 'KICK'; msgId?: string; src: string }
   | { type: 'ERROR'; msgId?: string; src: string; error: RoomError }
   | { type: 'SESSION'; msgId?: string; src: string; playerId: string; playerToken: string }
-  | { type: 'STATE'; state: TState }
+  | { type: 'STATE'; state: TState; src?: string; epoch?: number }
   | { type: 'PUBLIC_STATE'; state: TState; updatedAt: number; hostEpoch: number }
   | { type: 'CHAT'; msgId?: string; message: TChat }
   | { type: 'CHAT_SYNC'; msgId?: string; messages: TChat[] }
@@ -81,6 +97,7 @@ type WireMessage<TState = unknown, TIntent = unknown, TChat = unknown> =
       payload: HostHandoffPayload<TState, TChat>
     }
   | { type: 'HOST_HANDOFF_ACK'; msgId: string; src: string }
+  | { type: 'REPLICA'; src: string; epoch: number; replica: FailoverReplica<TState, unknown, TChat> }
   | { type: 'TV_ASSIGN'; roomCode: string; src: string }
   | { type: 'TV_ACK'; roomCode: string; tvCode: string }
 
@@ -318,8 +335,17 @@ export function createMqttHostRoom<TState = unknown, TIntent = unknown, TSecret 
   const peerSweepMs = cfg.timing.peerSweepIntervalMs ?? PEER_SWEEP_INTERVAL_MS
   const upsertChat = options.upsertChat ?? defaultChatUpsert
   const isChatSyncIntent = options.isChatSyncIntent ?? defaultIsChatSyncIntent
+  const hostEpoch = options.hostEpoch ?? 0
+  const replicate = Boolean(options.replicateForFailover)
+  const replicaRefreshMs = cfg.timing.replicaRefreshMs ?? REPLICA_REFRESH_MS
 
   let signal: RoomSignalClient | null = null
+  let replicaTimer: ReturnType<typeof globalThis.setTimeout> | null = null
+  let replicaRefreshTimer: ReturnType<typeof globalThis.setInterval> | null = null
+  let lastReplicaAt = 0
+  /** A change went out once; send it again on the next HELLO tick in case QoS 0 dropped it. */
+  let replicaDirty = false
+  let supersededBy: string | null = null
   let helloTimer: ReturnType<typeof globalThis.setInterval> | null = null
   let sweepTimer: ReturnType<typeof globalThis.setInterval> | null = null
   let reconnectTimer: ReturnType<typeof globalThis.setTimeout> | null = null
@@ -395,7 +421,10 @@ export function createMqttHostRoom<TState = unknown, TIntent = unknown, TSecret 
     const filtered = options.sanitizeForPeer
       ? options.sanitizeForPeer(latestState, latestSecret, peerId, isDisplay)
       : latestState
-    signal.publish(topicTo(peerId), { type: 'STATE', state: filtered } satisfies WireMessage<TState, TIntent, TChat>)
+    signal.publish(
+      topicTo(peerId),
+      { type: 'STATE', state: filtered, src: clientId, epoch: hostEpoch } satisfies WireMessage<TState, TIntent, TChat>,
+    )
   }
 
   const pushChatTo = (peerId: string, message: TChat) => {
@@ -437,9 +466,53 @@ export function createMqttHostRoom<TState = unknown, TIntent = unknown, TSecret 
       type: 'PUBLIC_STATE',
       state: baselineState,
       updatedAt: cfg.now(),
-      hostEpoch: 1,
+      hostEpoch,
     }
     signal.publish(lobbyTopic, snapshot, true)
+  }
+
+  /** Publish the unredacted failover replica on the lobby (not retained). */
+  const publishReplica = () => {
+    if (!replicate || closed || !signal?.isReady() || latestState === null) return
+    lastReplicaAt = cfg.now()
+    const displayIds: string[] = []
+    for (const slot of peers.values()) {
+      if (slot.role === 'display') displayIds.push(slot.peerId)
+    }
+    const replica: FailoverReplica<TState, unknown, TChat> = {
+      hostId: clientId,
+      epoch: hostEpoch,
+      state: latestState,
+      ...(latestSecret !== undefined ? { secret: latestSecret } : {}),
+      peerIds: playerPeerIds(),
+      displayPeerIds: displayIds,
+      peerNames: peerNames(),
+      chatHistory,
+      ...(() => {
+        const meta = options.getFailoverMeta?.()
+        return meta ? { meta } : {}
+      })(),
+      updatedAt: cfg.now(),
+    }
+    signal.publish(
+      lobbyTopic,
+      { type: 'REPLICA', src: clientId, epoch: hostEpoch, replica } satisfies WireMessage<TState, TIntent, TChat>,
+    )
+  }
+
+  const scheduleReplica = () => {
+    if (!replicate) return
+    replicaDirty = true
+    if (replicaTimer !== null) return
+    const elapsed = cfg.now() - lastReplicaAt
+    if (elapsed >= REPLICA_THROTTLE_MS) {
+      publishReplica()
+      return
+    }
+    replicaTimer = globalThis.setTimeout(() => {
+      replicaTimer = null
+      publishReplica()
+    }, REPLICA_THROTTLE_MS - elapsed)
   }
 
   /** Coalesce baseline publishes — at most one per BASELINE_THROTTLE_MS. */
@@ -469,6 +542,8 @@ export function createMqttHostRoom<TState = unknown, TIntent = unknown, TSecret 
   const notifyPeers = (leftId?: string) => {
     emitStatus(signal?.isReady() ? 'connected' : 'connecting')
     callbacks.onPeerChange?.(playerPeerIds(), leftId, peerNames())
+    // Succession order changed — let candidates know.
+    scheduleReplica()
   }
 
   const removePeer = (peerId: string) => {
@@ -520,8 +595,8 @@ export function createMqttHostRoom<TState = unknown, TIntent = unknown, TSecret 
     signal?.publish(
       lobbyTopic,
       (options.hostSessionId
-        ? { type: 'HELLO', src: clientId, hostSessionId: options.hostSessionId }
-        : { type: 'HELLO', src: clientId }) satisfies WireMessage<TState, TIntent, TChat>,
+        ? { type: 'HELLO', src: clientId, hostSessionId: options.hostSessionId, epoch: hostEpoch }
+        : { type: 'HELLO', src: clientId, epoch: hostEpoch }) satisfies WireMessage<TState, TIntent, TChat>,
     )
   }
 
@@ -542,6 +617,14 @@ export function createMqttHostRoom<TState = unknown, TIntent = unknown, TSecret 
       globalThis.clearTimeout(baselineTimer)
       baselineTimer = null
     }
+    if (replicaTimer !== null) {
+      globalThis.clearTimeout(replicaTimer)
+      replicaTimer = null
+    }
+    if (replicaRefreshTimer !== null) {
+      globalThis.clearInterval(replicaRefreshTimer)
+      replicaRefreshTimer = null
+    }
   }
 
   const settleAllHandoffs = (ok: boolean) => {
@@ -556,9 +639,25 @@ export function createMqttHostRoom<TState = unknown, TIntent = unknown, TSecret 
   const handleMessage = (_topic: string, payload: string) => {
     lastActivityAt = cfg.now()
     const msg = parseWire<TState, TIntent, TChat>(payload)
+    if (msg && msg.type === 'HELLO' && msg.src && msg.src !== clientId && options.onSuperseded) {
+      // Another device is hosting this room (e.g. a player took over while we slept).
+      const other = { id: msg.src, epoch: typeof msg.epoch === 'number' ? msg.epoch : 0 }
+      if (hostOutranks(other, { id: clientId, epoch: hostEpoch })) {
+        if (supersededBy === null) {
+          supersededBy = msg.src
+          options.onSuperseded(msg.src, other.epoch, msg.hostSessionId)
+        }
+      } else {
+        // We win: re-assert quickly so the stale host steps down and guests stay put.
+        publishHello()
+        scheduleBaselinePublish()
+      }
+      return
+    }
     if (
       !msg ||
       msg.type === 'HELLO' ||
+      msg.type === 'REPLICA' ||
       msg.type === 'PUBLIC_STATE' ||
       msg.type === 'STATE' ||
       msg.type === 'CHAT' ||
@@ -665,7 +764,13 @@ export function createMqttHostRoom<TState = unknown, TIntent = unknown, TSecret 
           globalThis.clearInterval(sweepTimer)
           sweepTimer = null
         }
-        helloTimer = globalThis.setInterval(publishHello, helloIntervalMs)
+        helloTimer = globalThis.setInterval(() => {
+          publishHello()
+          if (replicaDirty && replicaTimer === null) {
+            replicaDirty = false
+            publishReplica()
+          }
+        }, helloIntervalMs)
         sweepTimer = globalThis.setInterval(() => {
           const t = cfg.now()
           for (const [peerId, slot] of peers) {
@@ -679,6 +784,12 @@ export function createMqttHostRoom<TState = unknown, TIntent = unknown, TSecret 
           pushChatSyncTo(peerId)
         }
         publishPublicBaseline()
+        if (replicate) {
+          publishReplica()
+          if (replicaRefreshTimer === null) {
+            replicaRefreshTimer = globalThis.setInterval(publishReplica, replicaRefreshMs)
+          }
+        }
       },
       onMessage: handleMessage,
       onDisconnect() {
@@ -713,12 +824,14 @@ export function createMqttHostRoom<TState = unknown, TIntent = unknown, TSecret 
         pushStateTo(peerId)
       }
       scheduleBaselinePublish()
+      scheduleReplica()
     },
     broadcastChat(message: TChat) {
       chatHistory = upsertChat(chatHistory, message)
       for (const peerId of peers.keys()) {
         pushChatTo(peerId, message)
       }
+      scheduleReplica()
     },
     sendIntent() {
       // Host applies intents locally.
@@ -837,6 +950,15 @@ export function createMqttHostRoom<TState = unknown, TIntent = unknown, TSecret 
       signal?.close()
       signal = null
     },
+    abandon() {
+      if (closed) return
+      closed = true
+      settleAllHandoffs(false)
+      clearTimers()
+      detachWake()
+      signal?.close()
+      signal = null
+    },
   }
 }
 
@@ -848,9 +970,11 @@ function createMqttSubscriberRoom<TState, TIntent, TSecret = void, TChat = unkno
 ): RoomTransport<TState, TIntent, TSecret, TChat> {
   const cfg = resolveConfig(options)
   const code = normalizeRoomCode(rawCode, cfg.codeLength)
-  let activeHostId = `${cfg.peerPrefix}${code}`
-  let activeHostSessionId: string | undefined = undefined
+  let activeHostId = options.initialHostId ?? `${cfg.peerPrefix}${code}`
+  let activeHostSessionId: string | undefined = options.initialHostSessionId
+  let activeHostEpoch = options.initialHostEpoch ?? 0
   const isDisplay = role === 'display'
+  const onFailoverTakeover = isDisplay ? undefined : options.onFailoverTakeover
   const clientId =
     options.peerId ??
     (isDisplay ? `${cfg.displayPeerPrefix}${randomToken(7)}` : `${cfg.peerPrefix}g-${randomToken(7)}`)
@@ -863,6 +987,7 @@ function createMqttSubscriberRoom<TState, TIntent, TSecret = void, TChat = unkno
   const peerPingMs = cfg.timing.peerPingMs ?? PEER_PING_MS
   const joinRetryMs = cfg.timing.joinRetryMs ?? JOIN_RETRY_MS
   const isDisplayAllowedIntent = options.isDisplayAllowedIntent ?? defaultIsChatSyncIntent
+  const failoverStaggerMs = cfg.timing.failoverStaggerMs ?? FAILOVER_STAGGER_MS
 
   let signal: RoomSignalClient | null = null
   let timeoutTimer: ReturnType<typeof globalThis.setTimeout> | null = null
@@ -879,6 +1004,10 @@ function createMqttSubscriberRoom<TState, TIntent, TSecret = void, TChat = unkno
   let lastDeliveredVersion = Number.NEGATIVE_INFINITY
   let hostDown = false
   let intentSeq = 0
+  let readySince = 0
+  let latestReplica: FailoverReplica<TState, unknown, TChat> | null = null
+  let takeoverTimer: ReturnType<typeof globalThis.setTimeout> | null = null
+  let tookOver = false
   const seenControlIds = new BoundedIdSet(500)
 
   const emitStatus = (status: RoomInfo['status'], error = '') => {
@@ -914,6 +1043,48 @@ function createMqttSubscriberRoom<TState, TIntent, TSecret = void, TChat = unkno
       globalThis.clearTimeout(reconnectTimer)
       reconnectTimer = null
     }
+    cancelTakeover()
+  }
+
+  function cancelTakeover() {
+    if (takeoverTimer !== null) {
+      globalThis.clearTimeout(takeoverTimer)
+      takeoverTimer = null
+    }
+  }
+
+  /** Switch which host this subscriber talks to (failover takeover or host restart). */
+  const adoptHost = (hostId: string, epoch: number, sessionId?: string) => {
+    const changed = hostId !== activeHostId || (sessionId !== undefined && sessionId !== activeHostSessionId)
+    activeHostId = hostId
+    if (epoch > activeHostEpoch) activeHostEpoch = epoch
+    if (sessionId) activeHostSessionId = sessionId
+    if (changed) {
+      cancelTakeover()
+      // A new host's version counter may restart below ours; accept its snapshots.
+      lastDeliveredVersion = Number.NEGATIVE_INFINITY
+      callbacks.onHostChanged?.(activeHostId, activeHostSessionId)
+    }
+    return changed
+  }
+
+  /**
+   * The host has gone quiet: if we hold a replica and are in the succession list,
+   * wait our turn (rank × stagger) and take over unless someone else does first.
+   */
+  const considerTakeover = () => {
+    if (!onFailoverTakeover || tookOver || closed || takeoverTimer !== null || !latestReplica) return
+    const rank = latestReplica.peerIds.indexOf(clientId)
+    if (rank < 0) return
+    takeoverTimer = globalThis.setTimeout(() => {
+      takeoverTimer = null
+      if (closed || tookOver || !hostDown || !latestReplica || !signal?.isReady()) return
+      // Only trust the silence if our own connection has been up long enough to have heard a HELLO.
+      const quietSince = Math.max(lastHelloAt, readySince)
+      if (cfg.now() - quietSince < hostDownAfterMs) return
+      tookOver = true
+      onFailoverTakeover(latestReplica)
+    }, rank * failoverStaggerMs)
   }
 
   const currentName = (): string | undefined => {
@@ -979,6 +1150,7 @@ function createMqttSubscriberRoom<TState, TIntent, TSecret = void, TChat = unkno
       hostDown = true
       emitStatus('connected')
     }
+    if (hostDown) considerTakeover()
   }
 
   const fail = (message: string) => {
@@ -1034,6 +1206,7 @@ function createMqttSubscriberRoom<TState, TIntent, TSecret = void, TChat = unkno
       maxReconnectBackoffMs: cfg.maxReconnectBackoffMs,
       onReady() {
         lastActivityAt = cfg.now()
+        readySince = cfg.now()
         publishJoin()
         startJoinLoop()
         startPingLoop()
@@ -1045,8 +1218,13 @@ function createMqttSubscriberRoom<TState, TIntent, TSecret = void, TChat = unkno
         if (!msg) return
 
         if (msg.type === 'HELLO' && msg.src) {
+          const epoch = typeof msg.epoch === 'number' ? msg.epoch : 0
+          // A stale host (e.g. the creator waking after a takeover) never pulls us back.
+          if (epoch < activeHostEpoch) return
           const isExpectedHost = msg.src === activeHostId
-          const hostChanged = Boolean(msg.src !== activeHostId && msg.hostSessionId !== undefined)
+          const hostChanged = Boolean(
+            msg.src !== activeHostId && (msg.hostSessionId !== undefined || epoch > activeHostEpoch),
+          )
           const sessionChanged = Boolean(msg.hostSessionId && msg.hostSessionId !== activeHostSessionId)
 
           if (!isExpectedHost && !hostChanged) {
@@ -1054,10 +1232,11 @@ function createMqttSubscriberRoom<TState, TIntent, TSecret = void, TChat = unkno
           }
 
           if (hostChanged || sessionChanged) {
-            activeHostId = msg.src
-            if (msg.hostSessionId) activeHostSessionId = msg.hostSessionId
-            callbacks.onHostChanged?.(activeHostId, activeHostSessionId)
+            adoptHost(msg.src, epoch, msg.hostSessionId)
+          } else if (epoch > activeHostEpoch) {
+            activeHostEpoch = epoch
           }
+          cancelTakeover()
 
           const wasDown = hostDown
           lastHelloAt = cfg.now()
@@ -1085,7 +1264,25 @@ function createMqttSubscriberRoom<TState, TIntent, TSecret = void, TChat = unkno
           }
           return
         }
+        if (msg.type === 'REPLICA' && msg.replica) {
+          if (msg.src === activeHostId && msg.epoch >= activeHostEpoch) {
+            // Proof of life as good as a HELLO.
+            lastHelloAt = cfg.now()
+            if (onFailoverTakeover) latestReplica = msg.replica
+          }
+          return
+        }
         if (msg.type === 'STATE' && msg.state !== undefined) {
+          if (msg.src && msg.src !== activeHostId) {
+            // Ignore stale hosts; follow a newer one that answered us before its HELLO arrived.
+            const epoch = typeof msg.epoch === 'number' ? msg.epoch : 0
+            if (epoch <= activeHostEpoch) return
+            adoptHost(msg.src, epoch)
+          }
+          // STATE comes from the live host, so it counts as a heartbeat. Without this a
+          // guest that joined less than one HELLO interval before the host froze would
+          // never notice the host going quiet.
+          lastHelloAt = cfg.now()
           freshStateReceived = true
           markConnected()
           deliverSnapshot(msg.state)
@@ -1219,6 +1416,14 @@ function createMqttSubscriberRoom<TState, TIntent, TSecret = void, TChat = unkno
     },
     requestSync() {
       wakeAndResync()
+    },
+    abandon() {
+      if (closed) return
+      closed = true
+      clearTimers()
+      detachWake()
+      signal?.close()
+      signal = null
     },
     close() {
       closed = true

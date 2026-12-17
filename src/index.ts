@@ -1,5 +1,6 @@
 export * from './brokers.js'
 export * from './codes.js'
+export * from './failover.js'
 export * from './peerRoom.js'
 export * from './room.js'
 export * from './signal.js'
