@@ -457,3 +457,7 @@ npm run check   # TypeScript typecheck
 npm run build   # Emit dist/ JS + .d.ts
 npm test        # Run unit tests
 ```
+
+## Support
+
+If this project is useful to you, consider supporting development via [GitHub Sponsors](https://github.com/sponsors/invee123) or [Ko-fi](https://ko-fi.com/grantmarsh).
